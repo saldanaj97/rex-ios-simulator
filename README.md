@@ -56,14 +56,25 @@ You can also run the viewer by hand in any Rex pane: `python3 ~/.config/rex/rex-
 
 ## Let an agent drive it
 
-The viewer only shows the screen, so an agent in another pane can control the same simulator directly and you watch what it does. Give the agent the UDID from the viewer's bottom line.
+An agent in another pane can drive the same simulator while you watch. Have it send AXe commands through `sim-view.py act` instead of calling `axe` directly: the viewer marks the spot in the pane (a dot for a tap, a dotted line for a swipe) and names the action on the bottom line, waits half a second so you can follow along, then runs it and prints AXe's JSON result.
 
-- **With AXe:** `axe describe-ui --udid <UDID>` lists what's on screen, then `axe tap --label Continue --udid <UDID>`, `axe type 'hello' --udid <UDID>`, and so on.
-- **Xcode only:** `xcrun simctl` can install and launch apps, open URLs, send pushes and take screenshots, but it can't tap or type. For that, an agent can write an XCUITest and run it with `xcodebuild test`.
+```sh
+python3 ~/.config/rex/rex-ios-simulator/sim-view.py act tap --label Continue
+python3 ~/.config/rex/rex-ios-simulator/sim-view.py act swipe --start-x 200 --start-y 600 --end-x 200 --end-y 300
+python3 ~/.config/rex/rex-ios-simulator/sim-view.py act type 'hello'
+```
+
+- `act` takes any AXe command that `axe serve` runs (tap, swipe, drag, touch, type, key, button, describe-ui, ...), with the same options. `--udid` is optional while one viewer is open; with several, pass the UDID shown on the viewer's bottom line.
+- Label, id and value taps get a marker when exactly one element matches.
+- The result and exit code match `axe --output json`, so `act` drops in wherever an agent used `axe`.
+- With no viewer open, `act` runs AXe directly.
+- `--lead SECONDS` on the viewer changes the pause before each agent action (default 0.5).
+
+Without AXe, agents can still use `xcrun simctl` to install and launch apps, open URLs, send pushes and take screenshots, but it can't tap or type. For that, an agent can write an XCUITest and run it with `xcodebuild test`.
 
 ## How it works
 
-Frames are PNG screenshots, from `axe serve` when AXe is installed and from `xcrun simctl io screenshot` otherwise. They're drawn with the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), and Rex reads each frame from disk, so Rex must run on the Mac with the simulator. Mouse reports, with pixel precision where the terminal supports it, are mapped through the letterbox to simulator points and sent through a second `axe serve`, one command at a time, in order.
+Frames are PNG screenshots, from `axe serve` when AXe is installed and from `xcrun simctl io screenshot` otherwise. They're drawn with the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), and Rex reads each frame from disk, so Rex must run on the Mac with the simulator. Mouse reports, with pixel precision where the terminal supports it, are mapped through the letterbox to simulator points and sent through a second `axe serve`, one command at a time, in order. Agent commands from `act` arrive on a Unix socket in `/tmp/sim-view-<uid>/` and join the same queue.
 
 Set `SIM_VIEW_LOG=/path/to/log` to log frames, terminal replies and input.
 

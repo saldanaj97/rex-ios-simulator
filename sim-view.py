@@ -9,7 +9,12 @@ the scroll wheel and typing in the pane reach the simulator.
 Frames are drawn with the Kitty graphics protocol, as PNG files the terminal
 reads from disk, so the terminal must run on this Mac.
 
-Usage: sim-view.py [--udid UDID] [--fps N] [--view-only]
+Usage: sim-view.py [--udid UDID] [--fps N] [--view-only] [--lead SECONDS]
+       sim-view.py act [--udid UDID] <axe command and options>
+
+`act` is for agents: it runs an AXe command (tap, swipe, type, ...) through the
+viewer showing that simulator, which marks the spot in the pane first, then
+prints AXe's JSON result. With no viewer running it runs AXe directly.
 Keys: ctrl+q quits, ctrl+x shuts the simulator down and quits, ctrl+o presses
 Home, ctrl+r redraws. With AXe, every other key goes to the simulator.
 
@@ -26,6 +31,8 @@ import re
 import select
 import shlex
 import shutil
+import socket
+import socketserver
 import signal
 import struct
 import subprocess
@@ -39,6 +46,13 @@ import tty
 IMAGE_ID = 7031  # Kitty image id for every frame; replaced in place.
 TAP_SLOP = 8.0  # points a press may move and still count as a tap
 LONG_PRESS = 0.5  # seconds held before a still press becomes a long press
+MARK_HOLD = 0.7  # seconds a marker stays after the agent's action
+# Agent sockets: short paths (Unix sockets allow ~104 bytes), one folder per user.
+SOCK_DIR = "/tmp/sim-view-%d" % os.getuid()
+
+
+def sock_path(udid):
+    return os.path.join(SOCK_DIR, udid + ".sock")
 
 
 LOG = os.environ.get("SIM_VIEW_LOG")  # a file path, for debugging
@@ -106,14 +120,26 @@ class Axe:
         if '"ready":true' not in ready:
             raise RuntimeError("axe serve didn't start: " + ready.strip())
 
-    def call(self, *args):
+    def call_raw(self, *args):
+        """Runs one command and returns AXe's whole JSON reply."""
+        args = [str(a) for a in args]
+        # serve reads one command per line and answers each with one line, so a
+        # newline in an argument, or an empty command, would put every later
+        # reply out of step.
+        if not args or not args[0].strip():
+            raise ValueError("empty command")
+        if any("\n" in a or "\r" in a for a in args):
+            raise ValueError("arguments can't contain line breaks")
         with self.lock:
-            self.proc.stdin.write(" ".join(shlex.quote(str(a)) for a in args) + "\n")
+            self.proc.stdin.write(" ".join(shlex.quote(a) for a in args) + "\n")
             self.proc.stdin.flush()
             line = self.proc.stdout.readline()
         if not line:
             raise RuntimeError("axe serve exited")
-        reply = json.loads(line)
+        return json.loads(line)
+
+    def call(self, *args):
+        reply = self.call_raw(*args)
         if reply.get("didError"):
             raise RuntimeError(reply.get("error", {}).get("message", "axe error"))
         return reply.get("data", {}).get("result", {})
@@ -281,6 +307,12 @@ class Viewer:
         self.rows_cols = (24, 80)
         self.shown_error = None
         self.shutdown = False  # shut the simulator down on exit (ctrl+x)
+        self.lead = args.lead  # seconds a marker shows before the agent's action
+        self.marker = None  # {"points": [(x, y)], "until": time} in points
+        self.marker_dirty = False
+        self.marker_cells = []  # (row, col) cells the marker is drawn in
+        self.server = None
+        self.sock = None
 
     def close_axe(self):
         for a in (self.axe, self.input_axe):
@@ -371,6 +403,8 @@ class Viewer:
         if box != self.box or self.dirty:
             out("\x1b[2J")
             self.box = box
+            self.marker_cells = []
+            self.marker_dirty = True
         col, row, c, r = box
         out("\x1b[%d;%dH" % (row + 1, col + 1))
         kitty(
@@ -390,18 +424,163 @@ class Viewer:
     def send(self, *args):
         log("send", *args)
         if self.input_axe:
-            self.queue.put(args)
+            self.queue.put(("user", args))
 
     def input_worker(self):
-        """Sends input to the simulator one command at a time, in order."""
+        """Sends input to the simulator one command at a time, in order: the
+        user's and the agents' share this queue."""
         while True:
-            args = self.queue.get()
-            if args is None or not self.input_axe:
+            item = self.queue.get()
+            if item is None or not self.input_axe:
                 return
+            kind, payload = item
+            if kind == "agent":
+                self.run_agent(payload)
+                continue
             try:
-                self.input_axe.call(*args)
+                self.input_axe.call(*payload)
             except Exception as e:
-                self.note("%s failed: %s" % (args[0], e))
+                self.note("%s failed: %s" % (payload[0], e))
+
+    # ---------------------------------------------------------- agents
+
+    def run_agent(self, job):
+        """An agent's command: mark the spot, wait, run it, return AXe's reply."""
+        args = job["args"]
+        try:
+            points = self.marker_points(args)
+        except Exception as e:  # a marker is a nicety; never let it block the action
+            log("agent", "no marker:", e)
+            points = []
+        try:
+            log("agent", "mark", points, *args)
+            self.note("agent: " + describe(args), 3)
+            if points:
+                self.marker = {"points": points, "until": None}
+                self.marker_dirty = True
+                time.sleep(self.lead)
+            reply = self.input_axe.call_raw(*args)
+        except Exception as e:
+            reply = {"command": args[0] if args else "", "didError": True, "error": {"message": str(e)}}
+        if self.marker:
+            self.marker["until"] = time.time() + MARK_HOLD
+        log("agent", "done", "error" if reply.get("didError") else "ok")
+        job["reply"] = reply
+        job["done"].set()
+
+    def marker_points(self, args):
+        """Where an AXe command will touch, in points: one spot, or a path."""
+        opts = parse_opts(args[1:])
+        num = lambda k: float(opts[k]) if k in opts else None
+        cmd = args[0]
+        if cmd in ("tap", "touch"):
+            x, y = num("-x"), num("-y")
+            if x is not None and y is not None:
+                return [(x, y)]
+            if cmd == "tap":
+                spot = self.find_element(opts)
+                return [spot] if spot else []
+        if cmd in ("swipe", "drag"):
+            sx, sy, ex, ey = num("--start-x"), num("--start-y"), num("--end-x"), num("--end-y")
+            if None not in (sx, sy, ex, ey):
+                n = 8
+                return [(sx + (ex - sx) * i / n, sy + (ey - sy) * i / n) for i in range(n + 1)]
+        return []
+
+    def find_element(self, opts):
+        """The centre of the one element a label/id/value tap names, if exactly one matches."""
+        keys = {"--label": "AXLabel", "--id": "AXUniqueId", "--value": "AXValue"}
+        wanted = {keys[k]: v for k, v in opts.items() if k in keys}
+        if not wanted:
+            return None
+        tree = self.input_axe.call("describe-ui")
+        matches = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                if all(node.get(k) == v for k, v in wanted.items()):
+                    frame = element_frame(node)
+                    if frame and frame[2] > 0 and frame[3] > 0:
+                        matches.append(frame)
+                for child in node.get("children") or []:
+                    walk(child)
+            elif isinstance(node, list):
+                for child in node:
+                    walk(child)
+
+        walk(tree)
+        if len(matches) != 1:
+            return None
+        x, y, w, h = matches[0]
+        return (x + w / 2, y + h / 2)
+
+    def to_cell(self, x, y):
+        """Simulator points to a (row, col) cell in the pane, 0-based, or None."""
+        if not self.box or not self.points:
+            return None
+        col, row, c, r = self.box
+        cx = col + int(x / self.points[0] * c)
+        cy = row + int(y / self.points[1] * r)
+        if not (col <= cx < col + c and row <= cy < row + r):
+            return None
+        return cy, cx
+
+    def draw_marker(self):
+        """Erases the old marker and draws the current one. Only the main loop
+        calls this, so drawing never interleaves with a frame."""
+        self.marker_dirty = False
+        for row, col in self.marker_cells:
+            out("\x1b[%d;%dH " % (row + 1, col + 1))
+        self.marker_cells = []
+        if not self.marker:
+            return
+        cells = []
+        for x, y in self.marker["points"]:
+            cell = self.to_cell(x, y)
+            if cell and cell not in cells:
+                cells.append(cell)
+        # Foreground colour only, so the frame still shows around the glyph.
+        for i, (row, col) in enumerate(cells):
+            glyph = "\u25c9" if i == len(cells) - 1 else "\u2022"
+            out("\x1b[%d;%dH\x1b[1;38;5;208m%s\x1b[0m" % (row + 1, col + 1, glyph))
+        self.marker_cells = cells
+
+    def start_server(self):
+        """Listens for `sim-view.py act` on a socket named for this simulator."""
+        try:
+            os.makedirs(SOCK_DIR, mode=0o700, exist_ok=True)
+            if os.stat(SOCK_DIR).st_uid != os.getuid():
+                raise RuntimeError(SOCK_DIR + " belongs to another user")
+            path = sock_path(self.udid)
+            if os.path.exists(path):
+                if connect(path):
+                    self.note("another viewer takes agent commands for this simulator", 5)
+                    return
+                os.unlink(path)  # left by a viewer that died
+            viewer = self
+
+            class Handler(socketserver.StreamRequestHandler):
+                def handle(self):
+                    try:
+                        request = json.loads(self.rfile.readline() or b"{}")
+                        args = strip_udid([str(a) for a in request.get("args") or []])
+                    except Exception as e:
+                        args, reply = None, {"didError": True, "error": {"message": "bad request: %s" % e}}
+                    if args is not None:
+                        job = {"args": args, "done": threading.Event(), "reply": None}
+                        viewer.queue.put(("agent", job))
+                        job["done"].wait(120)
+                        reply = job["reply"] or {"didError": True, "error": {"message": "timed out"}}
+                    self.wfile.write((json.dumps(reply) + "\n").encode())
+
+            class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+                daemon_threads = True
+
+            self.server = Server(path, Handler)
+            self.sock = path
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        except Exception as e:
+            self.note("agent channel off: %s" % e, 5)
 
     def flush_text(self):
         if self.text:
@@ -518,6 +697,7 @@ class Viewer:
         out("\x1b[?1049h\x1b[?25l\x1b[2J")
         if self.input_axe:
             out("\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1016$p")
+            self.start_server()
         resized = []
         signal.signal(signal.SIGWINCH, lambda *_: resized.append(1))
         esc_since = 0.0
@@ -541,6 +721,12 @@ class Viewer:
                     self.message = ""
                 self.status_dirty = False
                 self.status(*self.rows_cols)
+            marker = self.marker
+            if marker and marker["until"] and time.time() > marker["until"]:
+                self.marker = None
+                self.marker_dirty = True
+            if self.marker_dirty and self.box:
+                self.draw_marker()
             if self.wheel[0]:
                 self.flush_wheel()
             try:
@@ -562,6 +748,10 @@ class Viewer:
     def cleanup(self):
         self.capture.stop.set()
         self.queue.put(None)
+        if self.server:
+            self.server.server_close()
+            if self.sock and os.path.exists(self.sock):
+                os.unlink(self.sock)
         out("\x1b[?1016l\x1b[?1006l\x1b[?1002l\x1b[?1000l")
         kitty("a=d,d=I,i=%d,q=2" % IMAGE_ID)
         out("\x1b[?25h\x1b[?1049l")
@@ -569,11 +759,140 @@ class Viewer:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
+def parse_opts(args):
+    """`--name value` and `-x value` pairs from an AXe command line."""
+    opts = {}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a.startswith("-") and i + 1 < len(args) and not args[i + 1].startswith("--"):
+            opts[a] = args[i + 1]
+            i += 2
+        else:
+            i += 1
+    return opts
+
+
+def strip_udid(args):
+    """Removes --udid VALUE: the viewer's AXe is already bound to its simulator."""
+    out_args, i = [], 0
+    while i < len(args):
+        if args[i] == "--udid":
+            i += 2
+        elif args[i].startswith("--udid="):
+            i += 1
+        else:
+            out_args.append(args[i])
+            i += 1
+    return out_args
+
+
+def element_frame(node):
+    """An accessibility node's (x, y, w, h) in points."""
+    f = node.get("frame")
+    if isinstance(f, dict):
+        return (f.get("x", 0), f.get("y", 0), f.get("width", 0), f.get("height", 0))
+    m = re.match(r"\{\{([-\d.]+), ([-\d.]+)\}, \{([-\d.]+), ([-\d.]+)\}\}", node.get("AXFrame") or "")
+    return tuple(float(v) for v in m.groups()) if m else None
+
+
+def describe(args):
+    """A short label for an agent's command, for the status line."""
+    opts = parse_opts(args[1:])
+    for key in ("--label", "--id", "--value"):
+        if key in opts:
+            return "%s %s" % (args[0], opts[key])
+    if args[0] == "type" and len(args) > 1:
+        return "type %r" % args[1][:30]
+    if args[0] == "button" and len(args) > 1:
+        return "button " + args[1]
+    return args[0]
+
+
+def connect(path, timeout=None):
+    """A connected socket to a viewer, or None if nothing listens there."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout if timeout else 2)
+    try:
+        s.connect(path)
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
+def act(argv):
+    """`sim-view.py act [--udid UDID] <axe command>`: run it through the viewer."""
+    udid = None
+    if argv[:1] == ["--udid"] and len(argv) > 1:
+        udid, argv = argv[1], argv[2:]
+    udid = udid or parse_opts(argv).get("--udid")
+    args = strip_udid(argv)
+    if not args:
+        sys.exit("usage: sim-view.py act [--udid UDID] <axe command and options>")
+
+    # Find the viewer: the one for this UDID, or the only one running.
+    sock = None
+    if udid:
+        sock = connect(sock_path(udid))
+    elif os.path.isdir(SOCK_DIR):
+        live = []
+        for name in sorted(os.listdir(SOCK_DIR)):
+            if name.endswith(".sock"):
+                s = connect(os.path.join(SOCK_DIR, name))
+                if s:
+                    live.append((name[:-5], s))
+        if len(live) > 1:
+            for _, s in live:
+                s.close()
+            sys.exit("more than one viewer is running; pass --udid: " + ", ".join(u for u, _ in live))
+        if live:
+            udid, sock = live[0]
+
+    if sock is None:
+        # No viewer: run AXe directly. Only here, before anything was sent, so
+        # a command never runs twice.
+        if not udid:
+            booted = run(["xcrun", "simctl", "list", "devices", "booted", "-j"])
+            udids = [d["udid"] for ds in json.loads(booted.stdout or "{}").get("devices", {}).values() for d in ds]
+            if len(udids) != 1:
+                sys.exit("pass --udid: %d simulators are booted" % len(udids))
+            udid = udids[0]
+        if not shutil.which("axe"):
+            sys.exit("act needs AXe: brew install cameroncooke/axe/axe")
+        result = subprocess.run(["axe", "--output", "json"] + args + ["--udid", udid])
+        sys.exit(result.returncode)
+
+    sock.settimeout(130)
+    sock.sendall((json.dumps({"args": args}) + "\n").encode())
+    data = b""
+    try:
+        while not data.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    except socket.timeout:
+        sys.exit("the viewer didn't answer in time")
+    finally:
+        sock.close()
+    reply = data.decode().strip()
+    print(reply)
+    try:
+        sys.exit(1 if json.loads(reply).get("didError") else 0)
+    except ValueError:
+        sys.exit(1)
+
+
 def main():
+    if sys.argv[1:2] == ["act"]:
+        act(sys.argv[2:])
+        return
     p = argparse.ArgumentParser(description="Show an iOS simulator in this terminal pane.")
     p.add_argument("--udid", help="simulator to show (default: the booted iPhone, booting one if needed)")
     p.add_argument("--fps", type=float, help="frames a second (default 10 with AXe; simctl manages about 2)")
     p.add_argument("--view-only", action="store_true", help="don't send input, even with AXe installed")
+    p.add_argument("--lead", type=float, default=0.5, help="seconds an agent's marker shows before its action (default 0.5)")
     args = p.parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty():
         sys.exit("sim-view needs a terminal")
