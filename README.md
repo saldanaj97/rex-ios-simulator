@@ -34,6 +34,7 @@ Press **shift+cmd+i**, or run **iOS Simulator** from the command palette. The vi
 | ctrl+q or ctrl+c | Close the viewer; the simulator keeps running |
 | ctrl+x | Shut the simulator down and close the viewer |
 | ctrl+o | Press the Home button |
+| ctrl+e | Inspect mode on or off: clicks copy elements instead of tapping (AXe) |
 | ctrl+r | Redraw |
 | anything else | Typed into the simulator (with AXe) |
 
@@ -53,6 +54,22 @@ require("rex-ios-simulator").setup({
 ```
 
 You can also run the viewer by hand in any Rex pane: `python3 ~/.config/rex/rex-ios-simulator/sim-view.py --help`.
+
+## Point an agent at an element
+
+Alt+click an element in the pane (or click it in inspect mode, ctrl+e) to copy a description an agent can act on, and the element is outlined for a moment:
+
+```
+iOS simulator element (iPhone 18 Pro, A031DF45-…):
+  Button "Settings"
+  id: Settings
+  role: AXButton
+  frame: x=305.7 y=389 w=68.3 h=90.7 (points); centre 339.8,434.3
+  inside: Group "Home screen icons"
+  tap it: sim-view.py act tap --id Settings
+```
+
+Paste it into your agent's prompt ("make this button bigger", "tap this and check the next screen"). It picks the smallest element under the click that has a label, id or value. Needs AXe.
 
 ## Let an agent drive it
 

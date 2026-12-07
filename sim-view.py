@@ -16,7 +16,12 @@ Usage: sim-view.py [--udid UDID] [--fps N] [--view-only] [--lead SECONDS]
 viewer showing that simulator, which marks the spot in the pane first, then
 prints AXe's JSON result. With no viewer running it runs AXe directly.
 Keys: ctrl+q quits, ctrl+x shuts the simulator down and quits, ctrl+o presses
-Home, ctrl+r redraws. With AXe, every other key goes to the simulator.
+Home, ctrl+r redraws, ctrl+e turns inspect mode on and off. With AXe, every other
+key goes to the simulator.
+
+Inspect (AXe only): alt+click an element, or click it in inspect mode, to copy
+an agent-ready description of it (label, type, id, frame, parents and an `act`
+command that taps it) to the clipboard.
 
 Stdlib only, and works with the python3 that ships with Xcode (3.9).
 """
@@ -313,6 +318,7 @@ class Viewer:
         self.marker_cells = []  # (row, col) cells the marker is drawn in
         self.server = None
         self.sock = None
+        self.inspect = False  # ctrl+e: clicks copy elements instead of tapping
 
     def close_axe(self):
         for a in (self.axe, self.input_axe):
@@ -385,7 +391,9 @@ class Viewer:
             mode = "view only"
         else:
             mode = "view only (install AXe to interact)"
-        keys = "^Q quit  ^X shut down  ^O home  ^R redraw"
+        keys = "^Q quit  ^X shut down  ^O home  ^R redraw  ^E inspect"
+        if self.inspect:
+            mode = "INSPECT: click an element to copy it"
         msg = self.message if time.time() < self.message_until else ""
         if self.capture.error:
             msg = "capture failed: " + self.capture.error
@@ -437,6 +445,9 @@ class Viewer:
             if kind == "agent":
                 self.run_agent(payload)
                 continue
+            if kind == "inspect":
+                self.run_inspect(*payload)
+                continue
             try:
                 self.input_axe.call(*payload)
             except Exception as e:
@@ -467,6 +478,31 @@ class Viewer:
         log("agent", "done", "error" if reply.get("didError") else "ok")
         job["reply"] = reply
         job["done"].set()
+
+    def run_inspect(self, x, y):
+        """Copies the element at (x, y) points, described for an agent, and outlines it."""
+        try:
+            tree = self.input_axe.call("describe-ui")
+        except Exception as e:
+            self.note("inspect failed: %s" % e, 4)
+            return
+        chain = element_at(tree, x, y)
+        if not chain:
+            self.note("no element here", 3)
+            return
+        node = chain[-1]
+        text = element_report(chain, self.device["name"], self.udid)
+        try:
+            subprocess.run(["pbcopy"], input=text.encode(), check=True)
+        except Exception as e:
+            self.note("couldn't copy: %s" % e, 4)
+            return
+        log("inspect", (x, y), node_name(node))
+        frame = element_frame(node)
+        if frame:
+            self.marker = {"rect": frame, "until": time.time() + 1.5}
+            self.marker_dirty = True
+        self.note("copied: " + node_name(node), 4)
 
     def marker_points(self, args):
         """Where an AXe command will touch, in points: one spot, or a path."""
@@ -534,6 +570,9 @@ class Viewer:
         self.marker_cells = []
         if not self.marker:
             return
+        if "rect" in self.marker:
+            self.draw_outline(*self.marker["rect"])
+            return
         cells = []
         for x, y in self.marker["points"]:
             cell = self.to_cell(x, y)
@@ -544,6 +583,26 @@ class Viewer:
             glyph = "\u25c9" if i == len(cells) - 1 else "\u2022"
             out("\x1b[%d;%dH\x1b[1;38;5;208m%s\x1b[0m" % (row + 1, col + 1, glyph))
         self.marker_cells = cells
+
+    def draw_outline(self, x, y, w, h):
+        """A box of line glyphs around an element (points), clipped to the image."""
+        col, row, c, r = self.box
+        to_col = lambda px: col + min(c - 1, max(0, int(px / self.points[0] * c)))
+        to_row = lambda py: row + min(r - 1, max(0, int(py / self.points[1] * r)))
+        left, right = to_col(x), to_col(x + w - 0.01)
+        top, bottom = to_row(y), to_row(y + h - 0.01)
+        glyphs = {}
+        for cx in range(left, right + 1):
+            glyphs[(top, cx)] = "\u2500"
+            glyphs[(bottom, cx)] = "\u2500"
+        for cy in range(top, bottom + 1):
+            glyphs[(cy, left)] = "\u2502"
+            glyphs[(cy, right)] = "\u2502"
+        glyphs[(top, left)], glyphs[(top, right)] = "\u250c", "\u2510"
+        glyphs[(bottom, left)], glyphs[(bottom, right)] = "\u2514", "\u2518"
+        for (cy, cx), glyph in glyphs.items():
+            out("\x1b[%d;%dH\x1b[1;38;5;51m%s\x1b[0m" % (cy + 1, cx + 1, glyph))
+        self.marker_cells = list(glyphs)
 
     def start_server(self):
         """Listens for `sim-view.py act` on a socket named for this simulator."""
@@ -610,7 +669,12 @@ class Viewer:
         end = pt or (sx, sy)
         ex, ey = end
         held = time.time() - t0
-        if abs(ex - sx) <= TAP_SLOP and abs(ey - sy) <= TAP_SLOP:
+        still = abs(ex - sx) <= TAP_SLOP and abs(ey - sy) <= TAP_SLOP
+        if still and (self.inspect or code & 8):  # inspect mode, or alt+click
+            if self.input_axe:
+                self.queue.put(("inspect", (sx, sy)))
+            return
+        if still:
             if held >= LONG_PRESS:
                 self.send("touch", "-x", round(sx, 1), "-y", round(sy, 1), "--down", "--up", "--delay", round(held, 2))
             else:
@@ -649,6 +713,9 @@ class Viewer:
                 self.send("button", "home")
             elif ch == b"\x12":  # ctrl+r
                 self.dirty = True
+            elif ch == b"\x05":  # ctrl+e
+                self.inspect = not self.inspect
+                self.status_dirty = True
             elif ch in KEYS:
                 self.flush_text()
                 self.send("key", KEYS[ch])
@@ -687,6 +754,8 @@ class Viewer:
                     raise SystemExit
                 if b"\x12" in m:
                     self.dirty = True
+                if b"\x05" in m:
+                    self.note("inspect needs AXe: brew install cameroncooke/axe/axe", 4)
 
     # ---------------------------------------------------------- main loop
 
@@ -794,6 +863,78 @@ def element_frame(node):
         return (f.get("x", 0), f.get("y", 0), f.get("width", 0), f.get("height", 0))
     m = re.match(r"\{\{([-\d.]+), ([-\d.]+)\}, \{([-\d.]+), ([-\d.]+)\}\}", node.get("AXFrame") or "")
     return tuple(float(v) for v in m.groups()) if m else None
+
+
+def has_identity(node):
+    return any((node.get(k) or "").strip() for k in ("AXLabel", "AXUniqueId", "AXValue", "title"))
+
+
+def element_at(tree, x, y):
+    """The ancestor chain (outermost first) of the smallest element at (x, y)
+    that has a label, id or value; None if there is none."""
+    best = []  # (area, chain)
+
+    def walk(node, chain):
+        if isinstance(node, list):
+            for child in node:
+                walk(child, chain)
+            return
+        if not isinstance(node, dict):
+            return
+        frame = element_frame(node)
+        inside = frame and frame[0] <= x <= frame[0] + frame[2] and frame[1] <= y <= frame[1] + frame[3]
+        chain = chain + [node]
+        # Walk every child: a container's frame doesn't always hold its children
+        # (home screen pages, scroll views), so don't prune on it.
+        if inside and has_identity(node) and frame[2] * frame[3] > 0:
+            area = frame[2] * frame[3]
+            if not best or area <= best[0][0]:
+                best[:] = [(area, chain)]
+        for child in node.get("children") or []:
+            walk(child, chain)
+
+    walk(tree, [])
+    return best[0][1] if best else None
+
+
+def node_name(node):
+    kind = node.get("type") or node.get("role_description") or "Element"
+    label = (node.get("AXLabel") or node.get("title") or "").strip()
+    return '%s "%s"' % (kind, label) if label else kind
+
+
+def element_report(chain, device, udid):
+    """An agent-ready description of the last element in chain."""
+    node = chain[-1]
+    x, y, w, h = element_frame(node)
+    lines = ["iOS simulator element (%s, %s):" % (device, udid), "  " + node_name(node)]
+    for key, name in (("AXUniqueId", "id"), ("AXValue", "value"), ("role", "role"), ("help", "hint")):
+        value = node.get(key)
+        if value not in (None, "", []):
+            lines.append("  %s: %s" % (name, value))
+    traits = node.get("traits")
+    if traits:
+        lines.append("  traits: " + ", ".join(str(t) for t in traits))
+    if node.get("enabled") is False:
+        lines.append("  disabled")
+    lines.append("  frame: x=%g y=%g w=%g h=%g (points); centre %g,%g" % (
+        round(x, 1), round(y, 1), round(w, 1), round(h, 1), round(x + w / 2, 1), round(y + h / 2, 1)))
+    # Named ancestors only, nearest first; unnamed groups say nothing useful.
+    parents = []
+    for n in reversed(chain[:-1]):
+        name = (n.get("AXLabel") or n.get("title") or "").strip() or n.get("AXUniqueId")
+        if name and n.get("type") != "Application":
+            parents.append('%s "%s"' % (n.get("type") or "Element", name))
+    if parents:
+        lines.append("  inside: " + " < ".join(parents[:4]))
+    if node.get("AXUniqueId"):
+        target = "--id %s" % shlex.quote(node["AXUniqueId"])
+    elif (node.get("AXLabel") or "").strip():
+        target = "--label %s" % shlex.quote(node["AXLabel"])
+    else:
+        target = "-x %g -y %g" % (round(x + w / 2, 1), round(y + h / 2, 1))
+    lines.append("  tap it: sim-view.py act tap %s" % target)
+    return "\n".join(lines) + "\n"
 
 
 def describe(args):
