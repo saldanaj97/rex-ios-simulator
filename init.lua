@@ -111,7 +111,10 @@ function M.setup(opts)
 				local current
 				for _, w in ipairs(now and now.windows or {}) do
 					for _, l in ipairs(w.layers or {}) do
-						current = block_rect(l.layout, sim_block) and block_rect(l.layout, sim_block)[3] or current
+						local rect = block_rect(l.layout, sim_block)
+						if rect then
+							current = rect[3]
+						end
 					end
 				end
 				if not current then

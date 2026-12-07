@@ -31,7 +31,7 @@ Press **shift+cmd+i**, or run **iOS Simulator** from the command palette. The vi
 
 | Key | Does |
 |---|---|
-| ctrl+q | Close the viewer |
+| ctrl+q or ctrl+c | Close the viewer |
 | ctrl+o | Press the Home button |
 | ctrl+r | Redraw |
 | anything else | Typed into the simulator (with AXe) |

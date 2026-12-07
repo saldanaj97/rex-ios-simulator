@@ -82,7 +82,9 @@ def pick_device(udid):
     ios.sort(key=lambda d: [int(n) for n in re.findall(r"\d+", d["runtime"])], reverse=True)
     d = ios[0]
     print("Booting " + d["name"] + "...", flush=True)
-    run(["xcrun", "simctl", "boot", d["udid"]])
+    result = run(["xcrun", "simctl", "boot", d["udid"]])
+    if result.returncode != 0:
+        sys.exit("couldn't boot %s: %s" % (d["name"], result.stderr.strip()))
     run(["xcrun", "simctl", "bootstatus", d["udid"]])
     return d
 
@@ -245,10 +247,11 @@ class Viewer:
         self.tmp = tempfile.mkdtemp(prefix="sim-view-")
         self.axe = None
         self.input_axe = None
-        if shutil.which("axe") and not args.view_only:
+        if shutil.which("axe"):
             try:
                 self.axe = Axe(self.udid)  # frames
-                self.input_axe = Axe(self.udid)  # input, so taps never wait on a frame
+                if not args.view_only:
+                    self.input_axe = Axe(self.udid)  # input, so taps never wait on a frame
             except Exception as e:
                 print("AXe unavailable, using simctl: %s" % e, flush=True)
                 self.close_axe()
@@ -271,6 +274,7 @@ class Viewer:
         self.message_until = 0.0
         self.status_dirty = False
         self.rows_cols = (24, 80)
+        self.shown_error = None
 
     def close_axe(self):
         for a in (self.axe, self.input_axe):
@@ -337,7 +341,12 @@ class Viewer:
 
     def status(self, rows, cols):
         name = self.device["name"]
-        mode = "AXe: click, drag, scroll, type" if self.input_axe else "view only (install AXe to interact)"
+        if self.input_axe:
+            mode = "AXe: click, drag, scroll, type"
+        elif self.axe:
+            mode = "view only"
+        else:
+            mode = "view only (install AXe to interact)"
         keys = "^Q quit  ^O home  ^R redraw"
         msg = self.message if time.time() < self.message_until else ""
         if self.capture.error:
@@ -462,14 +471,14 @@ class Viewer:
     def handle(self, events):
         for kind, m in events:
             if kind == "kitty":
-                if b"i=%d" % IMAGE_ID in m.group(1):
+                if (b"i=%d" % IMAGE_ID) in m.group(1).split(b","):
                     self.awaiting = 0.0
                     reply = (m.group(2) or b"").decode(errors="replace")
                     log("kitty", reply)
                     if reply != "OK":
                         self.note("terminal: " + reply, 5)
             elif kind == "mode":
-                if m.group(1) == b"1016" and m.group(2) in (b"1", b"2"):
+                if m.group(1) == b"1016" and m.group(2) in (b"1", b"2", b"3"):
                     self.pixel_mouse = True
                     out("\x1b[?1016h")
             elif kind == "mouse":
@@ -512,6 +521,9 @@ class Viewer:
                 self.draw()
             elif self.dirty and not frame:
                 self.draw()
+            if self.capture.error != self.shown_error:
+                self.shown_error = self.capture.error
+                self.status_dirty = True
             if self.status_dirty or (self.message and time.time() > self.message_until):
                 if self.message and time.time() > self.message_until:
                     self.message = ""
