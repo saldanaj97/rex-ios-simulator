@@ -3,11 +3,12 @@
 
 Needs only Xcode: frames come from `xcrun simctl io screenshot` (about 2 a
 second, view only). When AXe (https://github.com/cameroncooke/AXe) is on PATH,
-frames come from `axe serve` instead (about 10 a second), and clicks, drags,
-the scroll wheel and typing in the pane reach the simulator.
+frames come from `axe stream-video` instead (up to 24 a second), and clicks,
+drags, the scroll wheel and typing in the pane reach the simulator.
 
-Frames are drawn with the Kitty graphics protocol, as PNG files the terminal
-reads from disk, so the terminal must run on this Mac.
+Frames are drawn with the Kitty graphics protocol: raw pixels through shared
+memory, or PNG files the terminal reads from disk, so the terminal must run on
+this Mac. Unchanged frames are never sent.
 
 Usage: sim-view.py [--udid UDID] [--fps N] [--view-only] [--lead SECONDS]
        sim-view.py act [--udid UDID] <axe command and options>
@@ -47,6 +48,8 @@ import termios
 import threading
 import time
 import tty
+import zlib
+from multiprocessing import resource_tracker, shared_memory
 
 IMAGE_ID = 7031  # Kitty image id for every frame; replaced in place.
 TAP_SLOP = 8.0  # points a press may move and still count as a tap
@@ -169,17 +172,29 @@ def png_size(path):
 
 
 class Capture(threading.Thread):
-    """Captures each frame to a new file, keeping the last few; `latest` names the newest."""
+    """PNG screenshots, each to a new file (a terminal may cache an image by its
+    path). Unchanged frames are dropped, and capture slows down while the screen
+    is still. `latest` is the newest frame, as a dict."""
+
+    IDLE_INTERVAL = 0.5  # seconds between captures once the screen is still
 
     def __init__(self, udid, axe, fps, tmp):
         super().__init__(daemon=True)
         self.udid, self.axe, self.tmp = udid, axe, tmp
         self.interval = 1.0 / fps
-        self.latest = None  # (path, width, height, sequence)
+        self.latest = None
         self.error = None
+        self.failed = False
         self.stop = threading.Event()
-        self.ready = threading.Event()  # set when a new frame lands
+        self.wake_up = threading.Event()
         self.seq = 0
+        self.still = 0  # unchanged captures in a row
+        self.last = None
+
+    def wake(self):
+        """Back to full speed: input is coming, the screen is about to change."""
+        self.still = 0
+        self.wake_up.set()
 
     def grab(self, path):
         if self.axe:
@@ -192,24 +207,122 @@ class Capture(threading.Thread):
     def run(self):
         while not self.stop.is_set():
             start = time.time()
-            # A new name for every frame: a terminal may cache an image by its
-            # path and never read the file again.
             path = os.path.join(self.tmp, "frame%d.png" % self.seq)
             try:
                 self.grab(path)
-                w, h = png_size(path)
-                self.latest = (path, w, h, self.seq)
+                with open(path, "rb") as f:
+                    data = f.read()
                 self.error = None
-                self.seq += 1
-                self.ready.set()
-                old = os.path.join(self.tmp, "frame%d.png" % (self.seq - 4))
-                if os.path.exists(old):
-                    os.remove(old)
+                if data == self.last:
+                    os.remove(path)
+                    self.still += 1
+                else:
+                    self.last = data
+                    self.still = 0
+                    w, h = png_size(path)
+                    self.latest = {"kind": "png", "path": path, "w": w, "h": h, "iw": w, "ih": h, "seq": self.seq}
+                    self.seq += 1
+                    old = os.path.join(self.tmp, "frame%d.png" % (self.seq - 4))
+                    if os.path.exists(old):
+                        os.remove(old)
             except Exception as e:  # keep trying; the simulator may be rebooting
                 self.error = str(e)
-                self.ready.set()
                 self.stop.wait(1)
-            self.stop.wait(max(0, self.interval - (time.time() - start)))
+            interval = self.interval if self.still < 3 else max(self.interval, self.IDLE_INTERVAL)
+            self.wake_up.wait(max(0, interval - (time.time() - start)))
+            self.wake_up.clear()
+
+
+class StreamCapture(threading.Thread):
+    """Raw frames from `axe stream-video --format bgra`, scaled to the pane: no
+    PNG to encode or decode. Rows are padded to a multiple of 16 pixels, and the
+    padding holds leftover bytes, so it is cleared to transparent. Unchanged
+    frames are dropped. Sets `failed` if the stream doesn't look as expected, so
+    the viewer can fall back to screenshots."""
+
+    def __init__(self, udid, native, scale, fps):
+        super().__init__(daemon=True)
+        self.udid, self.native, self.fps = udid, native, fps
+        self.scale_arg = "%.4f" % scale
+        scale = float(self.scale_arg)  # the same double AXe parses
+        self.w = int(native[0] * scale)
+        self.h = int(native[1] * scale)
+        self.stride = (self.w + 15) // 16 * 16
+        self.latest = None
+        self.error = None
+        self.failed = False
+        self.stop = threading.Event()
+        self.seq = 0
+        self.proc = None
+
+    def wake(self):
+        pass
+
+    def looks_right(self, frame):
+        """The screen's pixels are opaque at both ends of the first, middle and
+        last rows: a wrong frame size would shift them into the padding."""
+        row_bytes = self.stride * 4
+        for y in (0, self.h // 2, self.h - 1):
+            row = frame[y * row_bytes:(y + 1) * row_bytes]
+            if row[3] != 255 or row[(self.w - 1) * 4 + 3] != 255:
+                return False
+        return True
+
+    def run(self):
+        size = self.stride * self.h * 4
+        try:
+            self.proc = subprocess.Popen(
+                ["axe", "stream-video", "--udid", self.udid, "--format", "bgra",
+                 "--fps", str(self.fps), "--scale", self.scale_arg],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+            )
+            stream = self.proc.stdout
+            pad = (self.stride - self.w) * 4
+            pads = range(self.w * 4, size, self.stride * 4)  # where each row's padding starts
+            blank = bytes(pad)
+            last = None
+            checked = False
+            while not self.stop.is_set():
+                frame = bytearray(size)
+                view, got = memoryview(frame), 0
+                while got < size:
+                    n = stream.readinto(view[got:])
+                    if not n:
+                        raise RuntimeError("the video stream ended")
+                    got += n
+                if not checked:
+                    if not self.looks_right(frame):
+                        raise ValueError("unexpected frame layout")
+                    checked = True
+                if frame == last:
+                    continue
+                last = frame
+                rgba = bytearray(frame)  # BGRA to RGBA: swap blue and red
+                rgba[0::4] = frame[2::4]
+                rgba[2::4] = frame[0::4]
+                if pad:
+                    for start in pads:
+                        rgba[start:start + pad] = blank
+                self.latest = {"kind": "raw", "data": bytes(rgba), "w": self.w, "h": self.h,
+                               "iw": self.stride, "ih": self.h, "seq": self.seq}
+                self.seq += 1
+                self.error = None
+        except Exception as e:
+            if not self.stop.is_set():
+                log("stream failed:", e)
+                self.error = str(e)
+                self.failed = True
+        finally:
+            self.close()
+
+    def close(self):
+        self.stop.set()
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except Exception:
+                self.proc.kill()
 
 
 # ---------------------------------------------------------------- terminal
@@ -291,8 +404,11 @@ class Viewer:
             except Exception as e:
                 print("AXe unavailable, using simctl: %s" % e, flush=True)
                 self.close_axe()
-        fps = args.fps or (10 if self.axe else 2)
-        self.capture = Capture(self.udid, self.axe, fps, self.tmp)
+        self.fps = args.fps
+        self.stream_ok = self.axe is not None and not args.no_stream
+        self.native = None  # the screen's size in pixels, for the stream
+        self.shm_ok = True  # send raw frames through shared memory
+        self.capture = None
         self.inputs = Input()
         self.queue = queue.Queue()
         self.points = None  # (width, height) of the screen in points
@@ -326,6 +442,66 @@ class Viewer:
                 a.close()
         self.axe = self.input_axe = None
 
+    # ---------------------------------------------------------- capture
+
+    def stream_scale(self):
+        """The stream scale that fills the pane's image area, in pixels."""
+        rows, cols = self.winsize()
+        cw, ch = self.cell
+        pw, ph = self.native
+        scale = min(cols * cw / pw, max(1, rows - 1) * ch / ph)
+        return min(0.95, max(0.2, scale))  # 1 pads the height too; stay below
+
+    def read_native(self):
+        s = self.axe.call("displays")["activeScreen"]
+        w, h = s["width"] * s["scale"], s["height"] * s["scale"]
+        if s.get("orientation", "portrait").startswith("landscape") and w < h:
+            w, h = h, w
+        return (int(round(w)), int(round(h)))
+
+    def start_capture(self):
+        """The raw stream when AXe can give one, else PNG screenshots."""
+        old = self.capture
+        if old:
+            old.stop.set()
+            if isinstance(old, StreamCapture):
+                old.close()
+        if self.stream_ok:
+            try:
+                self.native = self.read_native()
+                self.capture = StreamCapture(self.udid, self.native, self.stream_scale(), max(1, min(30, int(round(self.fps or 24)))))
+                self.capture.start()
+                log("capture: stream", self.native, self.capture.scale_arg, self.capture.stride, self.capture.h)
+                return
+            except Exception as e:
+                log("stream unavailable:", e)
+                self.stream_ok = False
+        self.capture = Capture(self.udid, self.axe, self.fps or (10 if self.axe else 2), self.tmp)
+        self.capture.start()
+        log("capture: screenshots")
+
+    def check_capture(self):
+        """Falls back when the stream fails; restarts it when the pane's size or
+        the screen's orientation needs another scale."""
+        cap = self.capture
+        if isinstance(cap, StreamCapture):
+            if cap.failed:
+                self.note("video stream failed (%s); using screenshots" % cap.error, 5)
+                self.stream_ok = False
+                self.start_capture()
+                return
+            if time.time() - getattr(self, "checked_at", 0) < 1.5:
+                return
+            self.checked_at = time.time()
+            try:
+                native = self.read_native()
+            except Exception:
+                return
+            scale = self.stream_scale() if native == self.native else None
+            if native != self.native or abs(scale - float(cap.scale_arg)) / float(cap.scale_arg) > 0.15:
+                log("capture: restart for", native, scale)
+                self.start_capture()
+
     # ---------------------------------------------------------- layout
 
     def winsize(self):
@@ -355,9 +531,15 @@ class Viewer:
         else:
             fx = (x - 1 - col + 0.5) / c
             fy = (y - 1 - row + 0.5) / r
+        fx /= self.content_x()  # the image's padded columns hold no screen
         if not (0 <= fx <= 1 and 0 <= fy <= 1):
             return None
         return fx * self.points[0], fy * self.points[1]
+
+    def content_x(self):
+        """The share of the image's width that is screen, not row padding."""
+        frame = self.capture.latest if self.capture else None
+        return frame["w"] / frame["iw"] if frame else 1.0
 
     def read_points(self, iw, ih):
         """Screen size in points, re-read when the image's shape changes (rotation)."""
@@ -395,7 +577,7 @@ class Viewer:
         if self.inspect:
             mode = "INSPECT: click an element to copy it"
         msg = self.message if time.time() < self.message_until else ""
-        if self.capture.error:
+        if self.capture and self.capture.error and not self.capture.failed:
             msg = "capture failed: " + self.capture.error
         text = "  ".join(p for p in (name, mode, keys, msg or self.udid) if p)
         out("\x1b[%d;1H\x1b[2K\x1b[7m %s\x1b[0m" % (rows, text[: max(0, cols - 2)]))
@@ -405,8 +587,8 @@ class Viewer:
         if not frame:
             out("\x1b[H\x1b[2KWaiting for the first frame from %s..." % self.device["name"])
             return
-        path, iw, ih, seq = frame
-        self.read_points(iw, ih)
+        iw, ih, seq = frame["iw"], frame["ih"], frame["seq"]
+        self.read_points(frame["w"], frame["h"])
         box, rows, cols = self.layout(iw, ih)
         if box != self.box or self.dirty:
             out("\x1b[2J")
@@ -415,22 +597,53 @@ class Viewer:
             self.marker_dirty = True
         col, row, c, r = box
         out("\x1b[%d;%dH" % (row + 1, col + 1))
-        kitty(
-            "a=T,t=f,f=100,i=%d,p=1,c=%d,r=%d,C=1,z=-1" % (IMAGE_ID, c, r),
-            base64.b64encode(path.encode()).decode(),
-        )
+        place = "i=%d,p=1,c=%d,r=%d,C=1,z=-1" % (IMAGE_ID, c, r)
+        if frame["kind"] == "png":
+            kitty("a=T,t=f,f=100," + place, base64.b64encode(frame["path"].encode()).decode())
+        else:
+            self.send_raw(frame, place)
         self.awaiting = time.time()
-        self.drawn_seq = seq
+        self.drawn_seq = (seq, id(self.capture))
         log("draw", seq, iw, ih, box, self.cell, "pixel_mouse" if self.pixel_mouse else "")
         self.rows_cols = (rows, cols)
         self.status(rows, cols)
         self.dirty = False
         self.status_dirty = False
 
+    def send_raw(self, frame, place):
+        """An RGBA frame: through shared memory (the terminal reads and removes
+        it), or zlib-compressed inline if the terminal refused that."""
+        data = frame["data"]
+        size = "f=32,s=%d,v=%d" % (frame["iw"], frame["ih"])
+        if self.shm_ok:
+            try:
+                shm = shared_memory.SharedMemory(create=True, size=len(data))
+                shm.buf[:len(data)] = data
+                name = shm._name  # with its leading slash, as shm_open wants
+                try:
+                    resource_tracker.unregister(name, "shared_memory")  # the terminal unlinks it
+                except Exception:
+                    pass
+                shm.close()
+                self.last_shm = name
+                kitty("a=T,t=s,%s,S=%d,%s" % (size, len(data), place), base64.b64encode(name.encode()).decode())
+                return
+            except Exception as e:
+                log("shared memory failed:", e)
+                self.shm_ok = False
+        payload = base64.b64encode(zlib.compress(data, 1)).decode()
+        chunks = [payload[i:i + 4096] for i in range(0, len(payload), 4096)] or [""]
+        for i, chunk in enumerate(chunks):
+            more = 1 if i < len(chunks) - 1 else 0
+            control = ("a=T,%s,o=z,%s,m=%d" % (size, place, more)) if i == 0 else "m=%d" % more
+            kitty(control, chunk)
+
     # ---------------------------------------------------------- input
 
     def send(self, *args):
         log("send", *args)
+        if self.capture:
+            self.capture.wake()
         if self.input_axe:
             self.queue.put(("user", args))
 
@@ -555,7 +768,7 @@ class Viewer:
         if not self.box or not self.points:
             return None
         col, row, c, r = self.box
-        cx = col + int(x / self.points[0] * c)
+        cx = col + int(x / self.points[0] * c * self.content_x())
         cy = row + int(y / self.points[1] * r)
         if not (col <= cx < col + c and row <= cy < row + r):
             return None
@@ -587,7 +800,8 @@ class Viewer:
     def draw_outline(self, x, y, w, h):
         """A box of line glyphs around an element (points), clipped to the image."""
         col, row, c, r = self.box
-        to_col = lambda px: col + min(c - 1, max(0, int(px / self.points[0] * c)))
+        cw_frac = self.content_x()
+        to_col = lambda px: col + min(c - 1, max(0, int(px / self.points[0] * c * cw_frac)))
         to_row = lambda py: row + min(r - 1, max(0, int(py / self.points[1] * r)))
         left, right = to_col(x), to_col(x + w - 0.01)
         top, bottom = to_row(y), to_row(y + h - 0.01)
@@ -731,7 +945,17 @@ class Viewer:
                     reply = (m.group(2) or b"").decode(errors="replace")
                     log("kitty", reply)
                     if reply != "OK":
-                        self.note("terminal: " + reply, 5)
+                        if self.shm_ok and getattr(self, "last_shm", None):
+                            # The terminal didn't take shared memory: send inline from now on.
+                            self.shm_ok = False
+                            try:
+                                shared_memory.SharedMemory(name=self.last_shm.lstrip("/")).unlink()
+                            except Exception:
+                                pass
+                            self.dirty = True
+                            log("shared memory refused:", reply)
+                        else:
+                            self.note("terminal: " + reply, 5)
             elif kind == "mode":
                 if m.group(1) == b"1016" and m.group(2) in (b"1", b"2", b"3"):
                     self.pixel_mouse = True
@@ -761,7 +985,7 @@ class Viewer:
 
     def loop(self):
         fd = 0
-        self.capture.start()
+        self.start_capture()
         threading.Thread(target=self.input_worker, daemon=True).start()
         out("\x1b[?1049h\x1b[?25l\x1b[2J")
         if self.input_axe:
@@ -774,11 +998,12 @@ class Viewer:
             if resized:
                 resized.clear()
                 self.dirty = True
+            self.check_capture()
             frame = self.capture.latest
             # Draw a new frame once the terminal has answered the last one
             # (or hasn't within a second).
             waiting = self.awaiting and time.time() - self.awaiting < 1.0
-            if not waiting and ((frame and frame[3] != self.drawn_seq) or self.dirty):
+            if not waiting and ((frame and (frame["seq"], id(self.capture)) != self.drawn_seq) or self.dirty):
                 self.draw()
             elif self.dirty and not frame:
                 self.draw()
@@ -815,7 +1040,10 @@ class Viewer:
                 self.handle(self.inputs.flush_lone_escape())
 
     def cleanup(self):
-        self.capture.stop.set()
+        if self.capture:
+            self.capture.stop.set()
+            if isinstance(self.capture, StreamCapture):
+                self.capture.close()
         self.queue.put(None)
         if self.server:
             self.server.server_close()
@@ -1031,8 +1259,9 @@ def main():
         return
     p = argparse.ArgumentParser(description="Show an iOS simulator in this terminal pane.")
     p.add_argument("--udid", help="simulator to show (default: the booted iPhone, booting one if needed)")
-    p.add_argument("--fps", type=float, help="frames a second (default 10 with AXe; simctl manages about 2)")
+    p.add_argument("--fps", type=float, help="frames a second at most (default 24 with AXe; simctl manages about 2)")
     p.add_argument("--view-only", action="store_true", help="don't send input, even with AXe installed")
+    p.add_argument("--no-stream", action="store_true", help="use PNG screenshots even with AXe (slower)")
     p.add_argument("--lead", type=float, default=0.5, help="seconds an agent's marker shows before its action (default 0.5)")
     args = p.parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty():

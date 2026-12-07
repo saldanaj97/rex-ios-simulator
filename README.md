@@ -3,7 +3,9 @@
 The iOS simulator, live in a [Rex](https://www.superlogical.com/rex) pane. Press a key and the simulator opens to the right of the pane you're in; press it again and it closes. No more switching between your terminal and the Simulator window.
 
 - **Xcode only:** a live view at about 2 frames a second.
-- **With [AXe](https://github.com/cameroncooke/AXe) installed:** about 10 frames a second, and the pane is interactive: click to tap, hold for a long press, drag to swipe, scroll, and type.
+- **With [AXe](https://github.com/cameroncooke/AXe) installed:** up to 24 frames a second, and the pane is interactive: click to tap, hold for a long press, drag to swipe, scroll, and type.
+
+An idle screen costs almost nothing: unchanged frames are dropped before they reach Rex.
 
 The viewer is one Python script with no dependencies. It runs on the `python3` that ships with Xcode.
 
@@ -49,7 +51,7 @@ require("rex-ios-simulator").setup({
   key = "ctrl+alt+cmd+i",   -- another key, or false for the palette only
   shutdown_key = "ctrl+alt+cmd+x",  -- a key for iOS Simulator: Shut Down (default none)
   share = 0.4,              -- the simulator's share of the pane's width (default 0.35)
-  args = { "--fps", "5" },  -- viewer arguments: --udid UDID, --fps N, --view-only
+  args = { "--fps", "15" }, -- viewer arguments: --udid UDID, --fps N, --view-only, --no-stream
 })
 ```
 
@@ -91,7 +93,18 @@ Without AXe, agents can still use `xcrun simctl` to install and launch apps, ope
 
 ## How it works
 
-Frames are PNG screenshots, from `axe serve` when AXe is installed and from `xcrun simctl io screenshot` otherwise. They're drawn with the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), and Rex reads each frame from disk, so Rex must run on the Mac with the simulator. Mouse reports, with pixel precision where the terminal supports it, are mapped through the letterbox to simulator points and sent through a second `axe serve`, one command at a time, in order. Agent commands from `act` arrive on a Unix socket in `/tmp/sim-view-<uid>/` and join the same queue.
+- **With AXe:** frames come from `axe stream-video --format bgra`, scaled to the pane's real pixel size, and reach Rex as raw RGBA through POSIX shared memory ([Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/), `t=s`), so no PNG is encoded or decoded. Rex must run on the Mac with the simulator. If the stream misbehaves, or with `--no-stream`, the viewer falls back to `axe serve` screenshots.
+- **Xcode only:** PNG screenshots from `xcrun simctl io screenshot`, read by Rex from disk.
+- **Idle screens:** unchanged frames are dropped, and screenshot capture slows to two a second until something changes or you give input.
+- **Input:** mouse reports, with pixel precision where the terminal supports it, are mapped to simulator points and sent through a separate `axe serve`, one command at a time, in order. Agent commands from `act` arrive on a Unix socket in `/tmp/sim-view-<uid>/` and join the same queue.
+
+Measured on an iPhone simulator in a Rex pane:
+
+| | Before | Now |
+|---|---|---|
+| Frame rate while scrolling (AXe) | ~9/s | ~22–25/s |
+| CPU on an idle screen (AXe) | ~88% (screenshots) | ~2% stream, ~1% viewer |
+| Frames sent to Rex on an idle screen | ~9/s | 0 |
 
 Set `SIM_VIEW_LOG=/path/to/log` to log frames, terminal replies and input.
 
