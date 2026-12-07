@@ -138,7 +138,7 @@ def png_size(path):
 
 
 class Capture(threading.Thread):
-    """Captures frames into three rotating files; `latest` names the newest."""
+    """Captures each frame to a new file, keeping the last few; `latest` names the newest."""
 
     def __init__(self, udid, axe, fps, tmp):
         super().__init__(daemon=True)
@@ -161,7 +161,9 @@ class Capture(threading.Thread):
     def run(self):
         while not self.stop.is_set():
             start = time.time()
-            path = os.path.join(self.tmp, "frame%d.png" % (self.seq % 3))
+            # A new name for every frame: a terminal may cache an image by its
+            # path and never read the file again.
+            path = os.path.join(self.tmp, "frame%d.png" % self.seq)
             try:
                 self.grab(path)
                 w, h = png_size(path)
@@ -169,6 +171,9 @@ class Capture(threading.Thread):
                 self.error = None
                 self.seq += 1
                 self.ready.set()
+                old = os.path.join(self.tmp, "frame%d.png" % (self.seq - 4))
+                if os.path.exists(old):
+                    os.remove(old)
             except Exception as e:  # keep trying; the simulator may be rebooting
                 self.error = str(e)
                 self.ready.set()
