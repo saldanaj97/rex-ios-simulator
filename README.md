@@ -31,18 +31,22 @@ Press **shift+cmd+i**, or run **iOS Simulator** from the command palette. The vi
 
 | Key | Does |
 |---|---|
-| ctrl+q or ctrl+c | Close the viewer |
+| ctrl+q or ctrl+c | Close the viewer; the simulator keeps running |
+| ctrl+x | Shut the simulator down and close the viewer |
 | ctrl+o | Press the Home button |
 | ctrl+r | Redraw |
 | anything else | Typed into the simulator (with AXe) |
 
 The bottom line shows the simulator's UDID.
 
+**iOS Simulator: Shut Down** in the command palette does the same as ctrl+x from any pane: it shuts down the simulator in this session's simulator pane (the one in the focused window first) and closes the pane. It has no key by default; set one with `shutdown_key`.
+
 ## Options
 
 ```lua
 require("rex-ios-simulator").setup({
   key = "ctrl+alt+cmd+i",   -- another key, or false for the palette only
+  shutdown_key = "ctrl+alt+cmd+x",  -- a key for iOS Simulator: Shut Down (default none)
   share = 0.4,              -- the simulator's share of the pane's width (default 0.35)
   args = { "--fps", "5" },  -- viewer arguments: --udid UDID, --fps N, --view-only
 })

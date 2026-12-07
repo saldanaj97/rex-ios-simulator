@@ -30,8 +30,10 @@ local function block_rect(node, block_id)
 end
 
 -- Options:
---   key    keybinding, or false for none (default "shift+cmd+i")
---   name   action name (default "simulator_pane")
+--   key           keybinding, or false for none (default "shift+cmd+i")
+--   shutdown_key  keybinding for Shut Down Simulator (default none)
+--   name          action name (default "simulator_pane"); the shutdown action is
+--                 the same name with "_shutdown" added
 --   share  the simulator's share of the focused pane's width (default 0.35)
 --   python interpreter for the viewer (default "/usr/bin/python3", which Xcode provides)
 --   args   extra viewer arguments, such as { "--udid", "<UDID>" } or { "--fps", "5" }
@@ -133,8 +135,50 @@ function M.setup(opts)
 		end,
 	})
 
+	-- Shuts down the simulator shown in this session's simulator pane and closes the
+	-- pane. The viewer does it on ctrl+x, so it knows which simulator it shows.
+	rex.action({
+		name = name .. "_shutdown",
+		title = "iOS Simulator: Shut Down",
+		keywords = "ios iphone simulator xcode device shutdown stop quit close",
+		run = function(ctx)
+			local view, err = rex.session.view()
+			if err then
+				error(err)
+			end
+			local found
+			for _, window in ipairs(view.windows or {}) do
+				for _, layer in ipairs(window.layers or {}) do
+					for _, block in ipairs(layer.blocks or {}) do
+						if block.label == label then
+							found = found or block.block_id
+							-- Prefer the pane in the focused pane's window.
+							if block_rect(layer.layout, ctx.block_id) then
+								found = block.block_id
+							end
+						end
+					end
+				end
+			end
+			if not found then
+				error("no simulator pane in this session; open one with " .. name, 0)
+			end
+			local _, failed = rex.call("block.event", {
+				session_id = ctx.session_id,
+				block_id = found,
+				event = { type = "paste", payload = { text = "\24" } }, -- ctrl+x
+			})
+			if failed then
+				error(failed)
+			end
+		end,
+	})
+
 	if opts.key ~= false then
 		rex.bind(opts.key or "shift+cmd+i", name)
+	end
+	if opts.shutdown_key then
+		rex.bind(opts.shutdown_key, name .. "_shutdown")
 	end
 	return M
 end

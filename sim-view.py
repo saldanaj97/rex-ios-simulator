@@ -10,8 +10,8 @@ Frames are drawn with the Kitty graphics protocol, as PNG files the terminal
 reads from disk, so the terminal must run on this Mac.
 
 Usage: sim-view.py [--udid UDID] [--fps N] [--view-only]
-Keys: ctrl+q quits, ctrl+o presses Home, ctrl+r redraws. With AXe, every other
-key goes to the simulator.
+Keys: ctrl+q quits, ctrl+x shuts the simulator down and quits, ctrl+o presses
+Home, ctrl+r redraws. With AXe, every other key goes to the simulator.
 
 Stdlib only, and works with the python3 that ships with Xcode (3.9).
 """
@@ -280,6 +280,7 @@ class Viewer:
         self.status_dirty = False
         self.rows_cols = (24, 80)
         self.shown_error = None
+        self.shutdown = False  # shut the simulator down on exit (ctrl+x)
 
     def close_axe(self):
         for a in (self.axe, self.input_axe):
@@ -352,7 +353,7 @@ class Viewer:
             mode = "view only"
         else:
             mode = "view only (install AXe to interact)"
-        keys = "^Q quit  ^O home  ^R redraw"
+        keys = "^Q quit  ^X shut down  ^O home  ^R redraw"
         msg = self.message if time.time() < self.message_until else ""
         if self.capture.error:
             msg = "capture failed: " + self.capture.error
@@ -461,6 +462,9 @@ class Viewer:
             ch = data[i:i + 1]
             if ch == b"\x11" or ch == b"\x03":  # ctrl+q, ctrl+c
                 raise SystemExit
+            if ch == b"\x18":  # ctrl+x
+                self.shutdown = True
+                raise SystemExit
             if ch == b"\x0f":  # ctrl+o
                 self.flush_text()
                 self.send("button", "home")
@@ -497,6 +501,9 @@ class Viewer:
             elif kind == "text" and self.input_axe:
                 self.on_key(m)
             elif kind == "text":
+                if b"\x18" in m:
+                    self.shutdown = True
+                    raise SystemExit
                 if b"\x11" in m or b"\x03" in m:
                     raise SystemExit
                 if b"\x12" in m:
@@ -583,6 +590,11 @@ def main():
     finally:
         viewer.cleanup()
         termios.tcsetattr(0, termios.TCSADRAIN, old)
+    if viewer.shutdown:
+        print("Shutting down %s..." % viewer.device["name"], flush=True)
+        result = run(["xcrun", "simctl", "shutdown", viewer.udid])
+        if result.returncode != 0:
+            sys.exit("couldn't shut down %s: %s" % (viewer.device["name"], result.stderr.strip()))
 
 
 if __name__ == "__main__":
