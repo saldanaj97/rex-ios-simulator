@@ -1,4 +1,4 @@
-# rex-simulator
+# rex-ios-simulator
 
 The iOS simulator, live in a [Rex](https://www.superlogical.com/rex) pane. Press a key and the simulator opens to the right of the pane you're in; press it again and it closes. No more switching between your terminal and the Simulator window.
 
@@ -12,13 +12,13 @@ The viewer is one Python script with no dependencies. It runs on the `python3` t
 1. Clone the repo into your Rex config folder:
 
    ```sh
-   git clone https://github.com/saldanaj97/rex-simulator ~/.config/rex/rex-simulator
+   git clone https://github.com/saldanaj97/rex-ios-simulator ~/.config/rex/rex-ios-simulator
    ```
 
 2. Add this line to `~/.config/rex/init.lua`:
 
    ```lua
-   require("rex-simulator").setup()
+   require("rex-ios-simulator").setup()
    ```
 
 3. Reload Rex's config: `rex config reload`.
@@ -41,14 +41,14 @@ The bottom line shows the simulator's UDID.
 ## Options
 
 ```lua
-require("rex-simulator").setup({
+require("rex-ios-simulator").setup({
   key = "ctrl+alt+cmd+i",   -- another key, or false for the palette only
   share = 0.4,              -- the simulator's share of the pane's width (default 0.35)
   args = { "--fps", "5" },  -- viewer arguments: --udid UDID, --fps N, --view-only
 })
 ```
 
-You can also run the viewer by hand in any Rex pane: `python3 ~/.config/rex/rex-simulator/sim-view.py --help`.
+You can also run the viewer by hand in any Rex pane: `python3 ~/.config/rex/rex-ios-simulator/sim-view.py --help`.
 
 ## Let an agent drive it
 

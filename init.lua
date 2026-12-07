@@ -1,9 +1,9 @@
--- rex-simulator: the iOS simulator, live in a Rex pane.
+-- rex-ios-simulator: the iOS simulator, live in a Rex pane.
 --
 -- In your Rex init.lua:
---   require("rex-simulator").setup()                         -- shift+cmd+i
---   require("rex-simulator").setup({ key = "ctrl+alt+cmd+i" }) -- another key
---   require("rex-simulator").setup({ key = false })            -- palette only
+--   require("rex-ios-simulator").setup()                         -- shift+cmd+i
+--   require("rex-ios-simulator").setup({ key = "ctrl+alt+cmd+i" }) -- another key
+--   require("rex-ios-simulator").setup({ key = false })            -- palette only
 --
 -- The action opens the simulator in a pane to the right of the focused one, and
 -- closes it when run again. Xcode alone gives a live view; with AXe installed,
