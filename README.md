@@ -1,5 +1,7 @@
 # rex-ios-simulator
 
+> **Moved:** this now lives in [saldanaj97/rex-toolkit](https://github.com/saldanaj97/rex-toolkit/tree/main/simulator), with its history. This repo is archived.
+
 The iOS simulator, live in a [Rex](https://www.superlogical.com/rex) pane. Press a key and the simulator opens to the right of the pane you're in; press it again and it closes. No more switching between your terminal and the Simulator window.
 
 - **Xcode only:** a live view at about 2 frames a second.
